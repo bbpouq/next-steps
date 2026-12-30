@@ -16,9 +16,44 @@ buttons is a normal outcome.
 - `/next-steps on|off` switches it, for all sessions. `/next-steps` alone shows
   the state and the shown and clicked counts.
 
-Each qualifying turn costs one extra model request over the conversation, mostly
-read from the prompt cache. The log (label, time, shown or clicked; the last 500)
-stays in the mod's local store.
+## What it runs, reads and sends
+
+**Programs.** One, fixed: `git --no-optional-locks status --porcelain=v1 -b`, at
+the start of each turn (also while the mod is switched off) and after a turn that
+finished while it is on. It finds changed files and unpushed commits, and changes
+nothing.
+
+**Tools.** One: `TaskList`, after a qualifying turn, to read the subjects of
+unfinished tasks.
+
+**Model requests.** One per qualifying turn, through your own Claude Code session
+and its model provider. Like any request in the session it carries the
+conversation so far (mostly read from the prompt cache), and after it the
+evidence: changed file names, branch state, the latest test command, its
+summary and up to 3 failing tests, commands that failed with the last line of their error, unfinished
+tasks, and the question the answer ended on. It counts toward your usage. The mod
+makes no other network call: no server of its own, no telemetry.
+
+**Prompts.** Nothing is submitted until you press a button. Then the mod submits
+the text the model wrote for that button, marked as coming from this plugin, with
+a note for Claude Code that you pressed it. The text can say more than the label.
+Commit, push, deploy, delete and similar steps show it in full before the second
+press. Your permission rules still apply to whatever Claude then does.
+
+**Hooks.** None of them changes, blocks or approves anything:
+
+- `tool.call`: notes the main agent's edits, test runs, errors and to-do list
+  from calls and their results, and passes each on as it was.
+- `turn.start`, `turn.complete`: clear the buttons, and start the work above.
+- `session.start`, `classic.SessionStart`: register `/next-steps`, and forget the
+  evidence on `/clear` or resume.
+- `command.run`: answers `/next-steps` only.
+- `ui.render`: draws this mod's own row above the prompt, never another mod's.
+
+**Stored on your machine.** The on/off setting, and a log of the last 500 events:
+the button's label, the time, the turn's id, whether it needed confirming, and
+shown or clicked. It is kept in Claude Code's local store for this plugin and is
+never sent anywhere.
 
 ## Install
 
