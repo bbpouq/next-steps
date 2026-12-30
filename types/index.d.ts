@@ -4,6 +4,8 @@ export type Step = {
   evidence: string
   /** Commit, push, deploy, delete and the like: a second press submits. */
   needsConfirm: boolean
+  /** A fixed rule made it, or the model did. */
+  source: 'rule' | 'model'
 }
 
 export type Offer = {
@@ -20,6 +22,8 @@ export type LogEntry = {
   turnId: string
   label: string
   needsConfirm: boolean
+  /** Absent on what version 0.1.0 logged. */
+  source?: 'rule' | 'model'
 }
 
 declare module 'claude-code' {

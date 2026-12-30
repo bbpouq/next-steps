@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ModelForkResult, On } from 'claude-code'
+import type { ModelCompleteResult, On } from 'claude-code'
 
 const BAND = {
   plugin: 'next-steps',
@@ -30,40 +30,49 @@ const PUSH = {
   risk: 'low',
 }
 
-const answered = (steps: unknown): ModelForkResult =>
+const ASKS = '2 tests fail.\n\nShould I fix them?'
+
+const answered = (steps: unknown): ModelCompleteResult =>
   ({ isAnswered: true, text: JSON.stringify(steps), usage: {} }) as never
 
 /** Stands for the engine beneath the mod, and plays a session's turns. */
 function engine($: Engine, on: On, store: Record<string, unknown> = {}) {
   const clock = mock.clock(on)
   mock.store(on, store)
-  const seen = { forks: 0, submitted: [] as string[] }
+  const seen = { calls: 0, runs: 0, prompt: '', submitted: [] as string[] }
   const world = {
     surfaces: ['terminal'] as string[],
-    fork: async (): Promise<ModelForkResult> => answered([FIX, PUSH]),
+    reply: async (): Promise<ModelCompleteResult> => answered([FIX, PUSH]),
   }
 
   on('command.register', () => ({ value: { command: 'next-steps' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.surfaces', () => ({ value: world.surfaces }) as never)
-  on('process.run', () => ({
-    value: {
-      exitCode: 0,
-      stdout: '## main...origin/main [ahead 2]\n',
-      stderr: '',
-      isStdoutTruncated: false,
-      isStderrTruncated: false,
-    },
-  }))
+  on('process.run', () => {
+    seen.runs += 1
+
+    return {
+      value: {
+        exitCode: 0,
+        stdout: '## main...origin/main [ahead 2]\n',
+        stderr: '',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      },
+    }
+  })
   on('tool.call', (_, e) =>
     e.tool === 'TaskList'
       ? ({ result: { tasks: [] } } as never)
+      : e.tool === 'WrapUp'
+        ? ({ result: { asks: true, nextStep: { actions: [{ label: 'Go' }] } } } as never)
       : ({ result: {}, text: '2 failed, 5 passed', isError: true } as never),
   )
-  on('model.fork', async () => {
-    seen.forks += 1
+  on('model.complete', async (_, e) => {
+    seen.calls += 1
+    seen.prompt = String(e.prompt)
 
-    return { value: await world.fork() } as never
+    return { value: await world.reply() } as never
   })
   on('prompt.submit', (_, e) => {
     seen.submitted.push(e.text)
@@ -95,10 +104,11 @@ function engine($: Engine, on: On, store: Record<string, unknown> = {}) {
     begin,
     runTests,
     end,
+    // Ends on a question, so the model is asked.
     turn: async (turnId = 't1') => {
       await begin(turnId)
       await runTests()
-      await end(turnId)
+      await end(turnId, { answer: ASKS })
     },
     labels: async () => {
       const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
@@ -140,7 +150,7 @@ test('no request for idle, aborted, subagent or headless turns', async ($, on) =
   s.world.surfaces = []
   await s.turn('t4')
 
-  expect(s.seen.forks).toBe(0)
+  expect(s.seen.calls).toBe(0)
   expect(await s.labels()).toEqual([])
 })
 
@@ -180,10 +190,10 @@ test('a new turn clears the buttons', async ($, on) => {
 
 test('an answer that lands after the next turn began is dropped', async ($, on) => {
   const s = engine($, on)
-  let land = (_: ModelForkResult) => {}
-  s.world.fork = () => new Promise(resolve => (land = resolve))
+  let land = (_: ModelCompleteResult) => {}
+  s.world.reply = () => new Promise(resolve => (land = resolve))
   await s.turn('t1')
-  expect(s.seen.forks).toBe(1)
+  expect(s.seen.calls).toBe(1)
 
   await s.begin('t2')
   land(answered([FIX]))
@@ -191,16 +201,16 @@ test('an answer that lands after the next turn began is dropped', async ($, on) 
   expect(await s.labels()).toEqual([])
 
   // Nor does it stand in for the next turn's own.
-  s.world.fork = async () => answered([PUSH])
+  s.world.reply = async () => answered([PUSH])
   await s.runTests()
-  await s.end('t2')
+  await s.end('t2', { answer: ASKS })
   expect(await s.labels()).toEqual([PUSH.label])
 })
 
 test('turning it off drops an answer under way', async ($, on) => {
   const s = engine($, on)
-  let land = (_: ModelForkResult) => {}
-  s.world.fork = () => new Promise(resolve => (land = resolve))
+  let land = (_: ModelCompleteResult) => {}
+  s.world.reply = () => new Promise(resolve => (land = resolve))
   await s.turn()
   await command($, 'off')
   land(answered([FIX]))
@@ -208,21 +218,55 @@ test('turning it off drops an answer under way', async ($, on) => {
   expect(await s.labels()).toEqual([])
 })
 
-test('a failed, throwing or empty model call shows nothing', async ($, on) => {
+test('an obvious step is offered without a model call', async ($, on) => {
   const s = engine($, on)
-  const calls: (() => Promise<ModelForkResult>)[] = [
-    async () => ({ isAnswered: false, reason: 'nothing-to-fork' }) as never,
+  await s.begin('t1')
+  await s.runTests()
+  await s.end('t1')
+  expect(s.seen.calls).toBe(0)
+  expect(await s.labels()).toEqual(['Fix 2 failing tests'])
+  expect((await command($, 'status')).text).toContain('By rule: clicked 0 of 1')
+})
+
+test('the model reads the request and the end of the answer', async ($, on) => {
+  const s = engine($, on)
+  await s.turn()
+  expect(s.seen.calls).toBe(1)
+  expect(s.seen.prompt).toContain('<user_request>\ngo')
+  expect(s.seen.prompt).toContain('Should I fix them?')
+})
+
+test('nothing is offered beside the app\'s own answer buttons', async ($, on) => {
+  const s = engine($, on)
+  await s.begin('t1')
+  await s.runTests()
+  await $.tool.call({ tool: 'WrapUp', recap: 'Ran.', ask: 'Fix?', actions: [{ label: 'Go' }] })
+  await s.end('t1', { answer: ASKS })
+  expect(s.seen.calls).toBe(0)
+  expect(await s.labels()).toEqual([])
+})
+
+test('switched off, it runs nothing at all', async ($, on) => {
+  const s = engine($, on, { isEnabled: false })
+  await s.turn()
+  expect(s.seen).toMatchObject({ calls: 0, runs: 0 })
+})
+
+test('a failed, throwing or empty model call falls back to the rules', async ($, on) => {
+  const s = engine($, on)
+  const calls: (() => Promise<ModelCompleteResult>)[] = [
+    async () => ({ isAnswered: false, reason: 'api-error' }) as never,
     async () => Promise.reject(new Error('down')),
     async () => answered([]),
     async () => answered([{ ...FIX, evidence: 'a hunch' }]),
   ]
 
-  for (const [i, fork] of calls.entries()) {
-    s.world.fork = fork
+  for (const [i, reply] of calls.entries()) {
+    s.world.reply = reply
     await s.turn(`t${i}`)
-    expect(await s.labels()).toEqual([])
+    expect(await s.labels()).toEqual(['Fix 2 failing tests'])
   }
-  expect(s.seen.forks).toBe(4)
+  expect(s.seen.calls).toBe(4)
 })
 
 const command = ($: Engine, args: string) =>
@@ -239,19 +283,19 @@ test('/next-steps off stops it, on resumes, and shown and clicked are counted', 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   // Arming is no click.
   await ui.press({ key: 'step-2' })
-  expect((await command($, '')).text).toContain('on. Shown 2, clicked 0')
+  expect((await command($, '')).text).toContain('on. Buttons clicked 0 of 2')
   await ui.press({ key: 'step-1' })
   await ui.unmount()
-  expect((await command($, '')).text).toContain('on. Shown 2, clicked 1')
+  expect((await command($, '')).text).toContain('on. Buttons clicked 1 of 2')
 
   await command($, 'off')
   await s.turn('t2')
-  expect(s.seen.forks).toBe(1)
+  expect(s.seen.calls).toBe(1)
   expect((await command($, '')).text).toContain('off.')
 
   await command($, 'on')
   await s.turn('t3')
-  expect(s.seen.forks).toBe(2)
+  expect(s.seen.calls).toBe(2)
   expect((await command($, 'maybe')).text).toContain('Usage')
 })
 

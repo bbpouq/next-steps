@@ -2,14 +2,17 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import {
   collectFacts,
+  drawsAppButtons,
   hasNewFiles,
   isBacked,
   isTestCommand,
+  modelPrompt,
   newTurn,
   parseGitStatus,
   parseSteps,
   parseTestRun,
   questionIn,
+  ruleSteps,
   shouldGenerate,
 } from '../hooks/logic'
 import type { Turn } from '../hooks/logic'
@@ -49,6 +52,17 @@ describe('trigger', () => {
     const aborted = { ...END, isAborted: true, reason: 'aborted' }
     expect(shouldGenerate(aborted, busy)).toBe(false)
     expect(shouldGenerate({ ...END, agentId: 'a1' }, busy)).toBe(false)
+  })
+
+  test('a turn the app draws answer buttons for is left to the app', () => {
+    const turn = did({ edited: ['a.ts'], hasAppButtons: true })
+    expect(shouldGenerate({ ...END, answer: 'Ship it?' }, turn)).toBe(false)
+
+    const box = (actions: unknown[]) => ({ nextStep: { actions } })
+    expect(drawsAppButtons(box([{ label: 'Ship' }]))).toBe(true)
+    expect(drawsAppButtons(box([]))).toBe(false)
+    expect(drawsAppButtons({ asks: false })).toBe(false)
+    expect(drawsAppButtons(null)).toBe(false)
   })
 
   test('only a question the answer closes on counts', () => {
@@ -107,7 +121,7 @@ describe('evidence', () => {
     )
     expect(git.branch).toBe('branch main vs origin/main is ahead 2')
     expect(git.files).toEqual(['modified src/a.ts', 'untracked new.ts'])
-    expect(hasNewFiles({ branch: '', files: ['untracked new.ts'] }, git)).toBe(true)
+    expect(hasNewFiles({ ...git, files: ['untracked new.ts'] }, git)).toBe(true)
     expect(hasNewFiles(git, git)).toBe(false)
     expect(hasNewFiles(null, git)).toBe(false)
   })
@@ -190,4 +204,116 @@ describe('filtering', () => {
     expect(risky('Finish auth fix', 'Fix it.', null)).toBe(true)
     expect(risky('Finish auth fix', 'Fix it.')).toBe(false)
   })
+})
+
+describe('risk wording', () => {
+  const asks = (prompt: string) =>
+    parse({ ...STEP, label: 'Next', prompt })[0]?.needsConfirm
+
+  test('being told not to is no risk', () => {
+    for (const prompt of [
+      'Draft the README. Do not push.',
+      "Prepare the files, but don't commit or push yet.",
+      'Show the plan without committing, pushing, or deploying.',
+      'Draft it, no push.',
+      "Run the tests; don't force-push.",
+      '写好草稿，不要提交或推送。',
+    ]) {
+      expect(asks(prompt), prompt).toBe(false)
+    }
+  })
+
+  test('a real one beside or behind a "not" still asks', () => {
+    for (const prompt of [
+      "Don't commit, push.",
+      'Do not push. Deploy to staging.',
+      'Do not deploy until the tests pass.',
+      "Don't commit without pushing.",
+      "Don't forget to push.",
+      "Don't just commit, push it too.",
+      'Commit it, but do not push.',
+      'Without asking, delete the branch.',
+      'No. Push it.',
+      'Why not push it now?',
+      '不要提交，直到测试通过再推送',
+      '不要推送，直接部署',
+    ]) {
+      expect(asks(prompt), prompt).toBe(true)
+    }
+  })
+})
+
+describe('rules', () => {
+  const git = (head: string, ...files: string[]) =>
+    parseGitStatus([`## main...origin/main${head}`, ...files].join('\n'))
+  const run = (output: string, isError: boolean, isStale = false) => ({
+    ...parseTestRun('npm test', output, isError)!,
+    isStale,
+  })
+  const tested = { ...newTurn(), ranTests: true }
+  const clean = git('')
+
+  test('failing tests are named and counted', () => {
+    const steps = ruleSteps({
+      before: clean,
+      git: clean,
+      test: run('FAIL src/auth.test.ts\nTests: 2 failed, 5 passed', true),
+      turn: tested,
+    })
+    expect(steps.map(s => s.label)).toEqual(['Fix 2 failing tests'])
+    expect(steps[0]?.prompt).toContain('src/auth.test.ts')
+    expect(steps[0]).toMatchObject({ needsConfirm: false, source: 'rule' })
+  })
+
+  test('an uncounted failure is still offered', () => {
+    const test = run('boom', true)
+    const steps = ruleSteps({ before: null, git: null, test, turn: tested })
+    expect(steps.map(s => s.label)).toEqual(['Fix the failing tests'])
+  })
+
+  test('edits after the run ask for a new one, not a fix or a commit', () => {
+    const steps = ruleSteps({
+      before: clean,
+      git: git('', ' M a.ts'),
+      test: run('Tests: 2 failed, 5 passed', true, true),
+      turn: { ...tested, edited: ['a.ts'] },
+    })
+    expect(steps.map(s => s.label)).toEqual(['Re-run npm test'])
+  })
+
+  test('green tests over new edits offer a commit, to confirm', () => {
+    const from = {
+      before: clean,
+      git: git('', ' M a.ts'),
+      test: run('5 passed', false),
+      turn: { ...tested, edited: ['a.ts'] },
+    }
+    const [step] = ruleSteps(from)
+    expect(step?.label).toBe('Commit 1 changed file')
+    expect(step?.needsConfirm).toBe(true)
+    // Files that were already changed before a turn that only ran tests.
+    expect(ruleSteps({ ...from, before: from.git, turn: tested })).toEqual([])
+  })
+
+  test('a push is offered by the turn that committed, and only then', () => {
+    const from = { before: clean, git: git(' [ahead 2]'), test: null, turn: newTurn() }
+    expect(ruleSteps(from)[0]).toMatchObject({
+      label: 'Push 2 commits',
+      needsConfirm: true,
+    })
+    expect(ruleSteps({ ...from, before: from.git })).toEqual([])
+    expect(ruleSteps({ ...from, before: null })).toEqual([])
+    expect(ruleSteps({ ...from, git: git(' [ahead 2, behind 1]') })).toEqual([])
+  })
+})
+
+test('the model gets a bounded excerpt, not the conversation', () => {
+  const prompt = modelPrompt({
+    facts: FACTS,
+    request: 'r'.repeat(9000),
+    answer: 'a'.repeat(90000) + ' Shall I?',
+  })
+  expect(prompt.length).toBeLessThan(5000)
+  expect(prompt).toContain('Shall I?')
+  expect(prompt).toContain('modified src/auth.ts')
 })

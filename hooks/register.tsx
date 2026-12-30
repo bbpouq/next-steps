@@ -4,26 +4,29 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { LogEntry, Offer, Step } from '../types'
 import {
   collectFacts,
-  forkPrompt,
+  drawsAppButtons,
   hasNewFiles,
   isMainTurnEnd,
   isTestCommand,
+  modelPrompt,
   newTurn,
   oneLine,
   parseGitStatus,
   parseSteps,
   parseTestRun,
   questionIn,
+  ruleSteps,
   shouldGenerate,
 } from './logic'
-import type { GitStatus, TestRun } from './logic'
+import type { Fact, GitStatus, TestRun } from './logic'
 
 const NAME = 'next-steps'
 const LOG_LIMIT = 500
+const MODEL = 'haiku'
 const EDIT_TOOLS = ['Edit', 'Write', 'NotebookEdit']
 
 const offer = atom({ plugin: 'next-steps', key: 'offer' } as const, null, {
-  shape: 'offer-1',
+  shape: 'offer-2',
 })
 
 async function gitStatus($: EngineInterface): Promise<GitStatus | null> {
@@ -60,6 +63,15 @@ async function isEnabled($: EngineInterface): Promise<boolean> {
   return (await $.store.get('isEnabled')) !== false
 }
 
+/** The status a turn starts from; switched off, nothing is run. */
+async function gitAtStart($: EngineInterface): Promise<GitStatus | null> {
+  try {
+    return (await isEnabled($)) ? await gitStatus($) : null
+  } catch {
+    return null
+  }
+}
+
 async function readLog($: EngineInterface): Promise<LogEntry[]> {
   const value = await $.store.get('log')
 
@@ -75,12 +87,13 @@ async function record(
 ): Promise<void> {
   try {
     const at = await $.clock.now()
-    const entries = steps.map(({ label, needsConfirm }) => ({
+    const entries = steps.map(({ label, needsConfirm, source }) => ({
       at,
       event,
       turnId,
       label,
       needsConfirm,
+      source,
     }))
 
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -144,6 +157,8 @@ const live = {
   generation: 0,
   pending: undefined as AbortController | undefined,
   turn: newTurn(),
+  /** What the person asked for in this turn. */
+  request: '',
   gitBefore: Promise.resolve<GitStatus | null>(null),
   lastTest: null as TestRun | null,
   todos: [] as string[],
@@ -155,6 +170,32 @@ async function invalidate($: EngineInterface): Promise<void> {
   live.pending?.abort()
   live.pending = undefined
   await update($, offer, () => null)
+}
+
+/** The small model's steps; none when the call fails or is cut. */
+async function modelSteps(
+  $: EngineInterface,
+  facts: readonly Fact[],
+  answer: string,
+): Promise<Step[]> {
+  const controller = new AbortController()
+  live.pending = controller
+
+  try {
+    const reply = await $.model.complete(
+      {
+        model: MODEL,
+        prompt: modelPrompt({ facts, request: live.request, answer }),
+        effort: 'low',
+        maxTokens: 800,
+      },
+      { signal: controller.signal },
+    )
+
+    return reply.isAnswered ? parseSteps(reply.text, facts) : []
+  } catch {
+    return []
+  }
 }
 
 async function generate(
@@ -179,37 +220,35 @@ async function generate(
     return
   }
 
-  const tasks = (await openTasks($)) ?? []
+  const question = questionIn(end.answer)
+  const rules = ruleSteps({ before, git, test: live.lastTest, turn: live.turn })
+  let steps = rules
 
-  if (isStale()) {
-    return
+  // A rule cannot answer a question, so that is the model's; so is a turn no
+  // rule covers.
+  if (question !== null || rules.length === 0) {
+    const tasks = (await openTasks($)) ?? []
+
+    if (isStale()) {
+      return
+    }
+
+    const facts = collectFacts({
+      git,
+      test: live.lastTest,
+      tasks: tasks.length > 0 ? tasks : live.todos,
+      turn: live.turn,
+      question,
+    })
+    // Without facts no step could be backed: there is nothing to ask.
+    const made = facts.length > 0 ? await modelSteps($, facts, end.answer) : []
+
+    if (isStale()) {
+      return
+    }
+
+    steps = made.length > 0 ? made : rules
   }
-
-  const facts = collectFacts({
-    git,
-    test: live.lastTest,
-    tasks: tasks.length > 0 ? tasks : live.todos,
-    turn: live.turn,
-    question: questionIn(end.answer),
-  })
-
-  // No step could be backed, so there is nothing to ask.
-  if (facts.length === 0) {
-    return
-  }
-
-  const controller = new AbortController()
-  live.pending = controller
-  const reply = await $.model.fork(
-    { prompt: forkPrompt(facts) },
-    { signal: controller.signal },
-  )
-
-  if (isStale() || !reply.isAnswered) {
-    return
-  }
-
-  const steps = parseSteps(reply.text, facts)
 
   if (steps.length === 0) {
     return
@@ -229,7 +268,7 @@ export const register: Register = on => {
     await $.command.register({
       name: NAME,
       description: 'Next-step buttons above the prompt: on, off, or status',
-      argumentHint: '[on|off]',
+      argumentHint: '[on|off|status]',
       immediate: true,
     })
 
@@ -251,7 +290,8 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       live.turn = newTurn()
-      live.gitBefore = gitStatus($)
+      live.gitBefore = gitAtStart($)
+      live.request = e.text
       await invalidate($)
     }
 
@@ -297,6 +337,8 @@ export const register: Register = on => {
 
     if (e.tool === 'AskUserQuestion') {
       live.turn.askedWithTool = true
+    } else if (e.tool === 'WrapUp') {
+      live.turn.hasAppButtons = drawsAppButtons(ran.result)
     } else if (e.tool === 'TodoWrite') {
       live.todos = e.todos
         .filter(todo => todo.status !== 'completed')
@@ -340,17 +382,23 @@ export const register: Register = on => {
       return { text: `Next steps: ${word}.`, isTextDisplayOnly: true }
     }
 
-    if (word !== '') {
-      return { text: 'Usage: /next-steps [on|off]', isTextDisplayOnly: true }
+    if (word !== '' && word !== 'status') {
+      return { text: 'Usage: /next-steps [on|off|status]', isTextDisplayOnly: true }
     }
 
     const log = await readLog($)
-    const count = (event: LogEntry['event']) =>
-      log.filter(entry => entry.event === event).length
+    const tally = (list: readonly LogEntry[]) => {
+      const count = (event: LogEntry['event']) =>
+        list.filter(entry => entry.event === event).length
+
+      return `clicked ${count('clicked')} of ${count('shown')}`
+    }
+    const from = (source: Step['source']) =>
+      tally(log.filter(entry => entry.source === source))
     const state = (await isEnabled($)) ? 'on' : 'off'
 
     return {
-      text: `Next steps: ${state}. Shown ${count('shown')}, clicked ${count('clicked')} (last ${LOG_LIMIT} events).`,
+      text: `Next steps: ${state}. Buttons ${tally(log)} (last ${LOG_LIMIT} events). By rule: ${from('rule')}. By the model: ${from('model')}.`,
       isTextDisplayOnly: true,
     }
   })
