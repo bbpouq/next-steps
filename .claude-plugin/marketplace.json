@@ -1,0 +1,5 @@
+{
+  "name": "next-steps-marketplace",
+  "owner": { "name": "bbpouq" },
+  "plugins": [{ "name": "next-steps", "source": "./" }]
+}

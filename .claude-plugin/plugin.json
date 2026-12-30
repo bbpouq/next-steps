@@ -1,0 +1,8 @@
+{
+  "name": "next-steps",
+  "version": "0.1.0",
+  "description": "Up to 3 evidence-backed next-step buttons above the prompt after a turn",
+  "author": { "name": "bbpouq" },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}
